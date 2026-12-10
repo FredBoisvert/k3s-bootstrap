@@ -422,13 +422,13 @@ log "Creating a user-owned kubeconfig for $KUBE_USER"
 
 root install -d \
   -o "$KUBE_USER" \
-  -g "$KUBE_USER" \
+  -g "$(id -g "$KUBE_USER")" \
   -m 0700 \
   "$KUBE_HOME/.kube"
 
 root install \
   -o "$KUBE_USER" \
-  -g "$KUBE_USER" \
+  -g "$(id -g "$KUBE_USER")" \
   -m 0600 \
   /etc/rancher/k3s/k3s.yaml \
   "$KUBE_HOME/.kube/config"
