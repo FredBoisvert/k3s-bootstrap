@@ -410,6 +410,281 @@ for attempt in $(seq 1 60); do
 done
 
 if [[ "$K3S_READY" != true ]]; then
+  root k3s kubectl get nodes -o wide || true
+  root k3s kubectl get pods -A || true
+  root journalctl -u k3s -n 200 --no-pager || true
+  die "K3s did not become Ready within five minutes"
+fi
+
+root k3s kubectl get nodes -o wide
+
+log "Creating a user-owned kubeconfig for $KUBE_USER"
+
+root install -d \
+  -o "$KUBE_USER" \
+  -g "$KUBE_USER" \
+  -m 0700 \
+  "$KUBE_HOME/.kube"
+
+root install \
+  -o "$KUBE_USER" \
+  -g "$KUBE_USER" \
+  -m 0600 \
+  /etc/rancher/k3s/k3s.yaml \
+  "$KUBE_HOME/.kube/config"
+
+export KUBECONFIG="$KUBE_HOME/.kube/config"
+
+run kubectl --kubeconfig "$KUBECONFIG" get nodes
+
+log "Installing Helm CLI"
+
+if command -v helm >/dev/null 2>&1; then
+  run helm version
+else
+  HELM_INSTALLER="$(mktemp)"
+  TEMP_FILES+=("$HELM_INSTALLER")
+
+  run curl -fsSL \
+    https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 \
+    -o "$HELM_INSTALLER"
+
+  root bash "$HELM_INSTALLER"
+  rm -f "$HELM_INSTALLER"
+
+  run helm version
+fi
+
+log "Installing Flux CLI"
+
+if command -v flux >/dev/null 2>&1; then
+  run flux --version
+else
+  FLUX_INSTALLER="$(mktemp)"
+  TEMP_FILES+=("$FLUX_INSTALLER")
+
+  run curl -fsSL https://fluxcd.io/install.sh -o "$FLUX_INSTALLER"
+  root bash "$FLUX_INSTALLER"
+  rm -f "$FLUX_INSTALLER"
+
+  run flux --version
+fi
+
+log "Checking Kubernetes prerequisites for Flux"
+
+run flux check --pre
+
+log "Installing or updating Flux controllers"
+
+run flux install
+
+run kubectl \
+  --kubeconfig "$KUBECONFIG" \
+  wait \
+  --namespace flux-system \
+  --for=condition=Available \
+  deployment \
+  --all \
+  --timeout=5m
+
+run flux check
+
+log "Creating the Flux Azure DevOps Git credential"
+
+FLUX_SECRET_FILE="$(mktemp)"
+TEMP_FILES+=("$FLUX_SECRET_FILE")
+
+GIT_USERNAME_B64="$(
+  printf '%s' "$GIT_USERNAME" | base64 | tr -d '\n'
+)"
+GIT_PAT_B64="$(
+  printf '%s' "$FLUX_GIT_PAT" | base64 | tr -d '\n'
+)"
+
+cat >"$FLUX_SECRET_FILE" <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${FLUX_SOURCE_NAME}
+  namespace: flux-system
+type: Opaque
+data:
+  username: ${GIT_USERNAME_B64}
+  password: ${GIT_PAT_B64}
+EOF
+
+run kubectl \
+  --kubeconfig "$KUBECONFIG" \
+  apply \
+  -f "$FLUX_SECRET_FILE"
+
+rm -f "$FLUX_SECRET_FILE"
+
+# Remove secrets from this process as soon as they are no longer needed.
+unset FLUX_GIT_PAT
+unset GIT_PAT_B64
+unset REGISTRY_PASSWORD
+
+if [[ -n "$APP_NAMESPACE" ]]; then
+  log "Ensuring application namespace exists: $APP_NAMESPACE"
+
+  if ! run kubectl \
+      --kubeconfig "$KUBECONFIG" \
+      get namespace "$APP_NAMESPACE" >/dev/null 2>&1; then
+    run kubectl \
+      --kubeconfig "$KUBECONFIG" \
+      create namespace "$APP_NAMESPACE"
+  else
+    verbose "Namespace already exists: $APP_NAMESPACE"
+  fi
+else
+  log "No application namespace was specified"
+  cat <<'EOF'
+The namespace containing a HelmRelease custom resource must exist before Flux
+can create that HelmRelease. This is separate from Helm's createNamespace
+setting, which applies when Helm installs the chart.
+
+If the HelmRelease is in a namespace other than flux-system/default, rerun with:
+  --app-namespace <namespace>
+EOF
+fi
+
+log "Creating Flux GitRepository source"
+
+GIT_SOURCE_FILE="$(mktemp)"
+TEMP_FILES+=("$GIT_SOURCE_FILE")
+
+jq -n \
+  --arg name "$FLUX_SOURCE_NAME" \
+  --arg url "$GIT_URL" \
+  --arg branch "$GIT_BRANCH" \
+  '{
+    apiVersion: "source.toolkit.fluxcd.io/v1",
+    kind: "GitRepository",
+    metadata: {
+      name: $name,
+      namespace: "flux-system"
+    },
+    spec: {
+      interval: "1m",
+      url: $url,
+      ref: {
+        branch: $branch
+      },
+      secretRef: {
+        name: $name
+      }
+    }
+  }' >"$GIT_SOURCE_FILE"
+
+run kubectl \
+  --kubeconfig "$KUBECONFIG" \
+  apply \
+  -f "$GIT_SOURCE_FILE"
+
+rm -f "$GIT_SOURCE_FILE"
+
+log "Creating Flux Kustomization for $GIT_PATH"
+
+APPS_KUSTOMIZATION_FILE="$(mktemp)"
+TEMP_FILES+=("$APPS_KUSTOMIZATION_FILE")
+
+jq -n \
+  --arg name "$FLUX_KUSTOMIZATION_NAME" \
+  --arg path "$GIT_PATH" \
+  --arg source "$FLUX_SOURCE_NAME" \
+  '{
+    apiVersion: "kustomize.toolkit.fluxcd.io/v1",
+    kind: "Kustomization",
+    metadata: {
+      name: $name,
+      namespace: "flux-system"
+    },
+    spec: {
+      interval: "5m",
+      path: $path,
+      prune: true,
+      wait: true,
+      timeout: "10m",
+      sourceRef: {
+        kind: "GitRepository",
+        name: $source
+      }
+    }
+  }' >"$APPS_KUSTOMIZATION_FILE"
+
+run kubectl \
+  --kubeconfig "$KUBECONFIG" \
+  apply \
+  -f "$APPS_KUSTOMIZATION_FILE"
+
+rm -f "$APPS_KUSTOMIZATION_FILE"
+
+if [[ "$CONFIGURE_UFW" == true ]]; then
+  log "Configuring UFW"
+
+  if ! command -v ufw >/dev/null 2>&1; then
+    root env DEBIAN_FRONTEND=noninteractive apt-get install -y ufw
+  fi
+
+  # Do not enable UFW automatically. Changing firewall state remotely can
+  # terminate SSH access. Rules are added only; the existing state is kept.
+  root ufw allow 80/tcp
+  root ufw allow 443/tcp
+
+  if [[ "$EXPOSE_API" == true ]]; then
+    root ufw allow 6443/tcp
+    log "WARNING: TCP 6443 was allowed by UFW"
+    log "Restrict Kubernetes API access at the network/firewall layer."
+  fi
+
+  root ufw status verbose || true
+fi
+
+if [[ -n "$TEST_IMAGE" ]]; then
+  log "Testing registry access with K3s CRI"
+
+  if ! root k3s crictl pull "$TEST_IMAGE"; then
+    root journalctl -u k3s -n 100 --no-pager || true
+    die "K3s could not pull the test image: $TEST_IMAGE"
+  fi
+fi
+
+log "Reconciling the Azure DevOps Git source"
+
+if ! run flux reconcile source git "$FLUX_SOURCE_NAME" \
+    --namespace flux-system \
+    --timeout=5m; then
+  run kubectl \
+    --kubeconfig "$KUBECONFIG" \
+    describe gitrepository "$FLUX_SOURCE_NAME" \
+    -n flux-system || true
+
+  die "Flux could not reconcile the Git repository"
+fi
+
+log "Reconciling application manifests"
+
+if ! run flux reconcile kustomization "$FLUX_KUSTOMIZATION_NAME" \
+    --namespace flux-system \
+    --with-source \
+    --timeout=10m; then
+
+  run flux get sources git -A || true
+  run flux get kustomizations -A || true
+  run flux get helmreleases -A || true
+
+  run kubectl \
+    --kubeconfig "$KUBECONFIG" \
+    describe kustomization "$FLUX_KUSTOMIZATION_NAME" \
+    -n flux-system || true
+
+  die "The application Kustomization did not reconcile successfully"
+fi
+
+log "Final cluster and Flux status"
+
+run kubectl --kubeconfig "$KUBECONFIG" get nodes -o wide
 run kubectl --kubeconfig "$KUBECONFIG" get pods -n flux-system
 run flux get sources git -A
 run flux get kustomizations -A
