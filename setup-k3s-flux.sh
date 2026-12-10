@@ -395,4 +395,103 @@ for attempt in $(seq 1 60); do
   if root k3s kubectl get node >/dev/null 2>&1; then
     NODE_READY="$(
       root k3s kubectl get nodes \
-        -o jsonpath='{range .items[*]}{range .status.conditions
+        -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{end}{end}' \
+        2>/dev/null || true
+    )"
+
+    if [[ "$NODE_READY" == *"True"* ]]; then
+      K3S_READY=true
+      break
+    fi
+  fi
+
+  verbose "K3s node is not Ready yet; attempt $attempt/60"
+  sleep 5
+done
+
+if [[ "$K3S_READY" != true ]]; then
+run kubectl --kubeconfig "$KUBECONFIG" get pods -n flux-system
+run flux get sources git -A
+run flux get kustomizations -A
+run flux get helmreleases -A
+
+log "Checking for unhealthy application pods"
+
+run kubectl \
+  --kubeconfig "$KUBECONFIG" \
+  get pods -A \
+  -o wide
+
+IMAGE_PULL_FAILURES="$(
+  kubectl \
+    --kubeconfig "$KUBECONFIG" \
+    get pods -A \
+    -o json 2>/dev/null |
+  jq -r '
+    .items[]
+    | select(
+        [
+          (.status.containerStatuses // [])[],
+          (.status.initContainerStatuses // [])[]
+          | .state.waiting.reason // empty
+        ]
+        | any(. == "ImagePullBackOff" or . == "ErrImagePull")
+      )
+    | "\(.metadata.namespace)/\(.metadata.name)"
+  ' || true
+)"
+
+if [[ -n "$IMAGE_PULL_FAILURES" ]]; then
+  printf '\nWARNING: Image-pull failures were detected:\n%s\n' \
+    "$IMAGE_PULL_FAILURES"
+
+  cat <<EOF
+
+Inspect a failing pod with:
+  kubectl describe pod <pod> -n <namespace>
+
+Test the exact image through K3s:
+  sudo k3s crictl pull ${REGISTRY_HOST}/<repository>:<tag>
+
+Verify that:
+  - the registry service principal has AcrPull;
+  - the username is its application/client ID;
+  - the password is its client secret;
+  - the image repository and tag exist;
+  - the registry hostname exactly matches ${REGISTRY_HOST}.
+EOF
+fi
+
+cat <<EOF
+
+============================================================
+K3s and Flux provisioning completed
+============================================================
+
+Kubeconfig:
+  $KUBE_HOME/.kube/config
+
+To use it as $KUBE_USER:
+  export KUBECONFIG="$KUBE_HOME/.kube/config"
+
+Useful checks:
+  kubectl get nodes
+  kubectl get pods -A
+  flux check
+  flux get sources git -A
+  flux get kustomizations -A
+  flux get helmreleases -A
+
+Registry configuration:
+  /etc/rancher/k3s/registries.yaml
+
+Git source:
+  $GIT_URL
+  branch: $GIT_BRANCH
+
+Reconciled path:
+  $GIT_PATH
+
+Remember to replace the temporary personal PAT before it expires.
+============================================================
+EOF
